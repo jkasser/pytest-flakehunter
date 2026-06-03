@@ -1,18 +1,25 @@
 """
 AI-powered root cause analysis for flaky tests.
-Calls the Anthropic API with clustered stack traces AND historical trend data
-to generate richer, more specific hypotheses.
+Uses the Anthropic SDK (one focused call per flaky test) to turn clustered
+stack traces and historical trend data into a concise root-cause hypothesis.
 """
 
 from __future__ import annotations
 import os
-import json
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from pytest_flakehunter.plugin import TestFlakeRecord
 
 from pytest_flakehunter.plugin import extract_frames, extract_error, short_path
+
+_SYSTEM_PROMPT = (
+    "You are an expert software engineer specializing in diagnosing flaky tests. "
+    "You analyze failure patterns, stack traces, and historical trends to provide "
+    "concise, actionable root cause hypotheses. Be specific: name timing races, "
+    "state pollution, resource exhaustion, external deps, or parameter-specific bugs. "
+    "Do not repeat stack traces. Respond in 3-4 sentences."
+)
 
 
 def analyze_flaky_test(
@@ -24,9 +31,15 @@ def analyze_flaky_test(
         return ""
 
     try:
-        import urllib.request
-        import urllib.error
+        from anthropic import Anthropic
+    except ImportError:
+        print(
+            "\n[flakehunter] anthropic package not found — "
+            "install it with: pip install pytest-flakehunter[ai]"
+        )
+        return ""
 
+    try:
         clusters = record.failure_clusters()
         cluster_summaries = []
         for fp, attempts in clusters.items():
@@ -84,9 +97,7 @@ def analyze_flaky_test(
                 lines.append(f"  Git branches with failures: {', '.join(branches[:5])}")
             history_section = "\n".join(lines)
 
-        prompt = f"""You are an expert software engineer analyzing a flaky pytest test.
-
-CURRENT RUN:
+        prompt = f"""CURRENT RUN:
 Test: {record.nodeid}
 Flake rate this run: {record.flake_rate:.0%} ({record.fail_count} failures in {len(record.attempts)} runs)
 Avg duration on failure: {_avg_fail_duration(record):.2f}s
@@ -95,34 +106,21 @@ Failure clusters:
 {chr(10).join(cluster_summaries) if cluster_summaries else "(no failures this run -- see historical data)"}
 {history_section}
 
-In 3-4 sentences, give a concise hypothesis about WHY this test is flaky.
-Be specific: timing races, state pollution, resource exhaustion, external deps, parameter-specific bugs.
-If historical data shows a trend, host correlation, or parameter correlation, call it out explicitly.
-Do not repeat the stack trace. Be direct and actionable."""
+If historical data shows a trend, host correlation, or parameter correlation, call it out explicitly."""
 
-        payload = json.dumps({
-            "model": "claude-sonnet-4-6",
-            "max_tokens": 400,
-            "messages": [{"role": "user", "content": prompt}]
-        }).encode()
-
-        req = urllib.request.Request(
-            "https://api.anthropic.com/v1/messages",
-            data=payload,
-            headers={
-                "x-api-key": api_key,
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            }
+        # No prompt caching here: the shared system prompt is far under the
+        # ~1024-token minimum cacheable block, so a cache breakpoint would be
+        # silently ignored, and the per-test user content can't be shared. The
+        # SDK still earns its keep with automatic retries on 429/5xx.
+        client = Anthropic(api_key=api_key)
+        response = client.messages.create(
+            model="claude-sonnet-4-6",
+            max_tokens=400,
+            system=_SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": prompt}],
+            timeout=20,
         )
-        try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                data = json.loads(resp.read())
-                return data["content"][0]["text"].strip()
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
-            print(f"\n[flakehunter] AI analysis failed for {record.nodeid}: {exc} — {body}")
-            return ""
+        return response.content[0].text.strip()
 
     except Exception as exc:
         print(f"\n[flakehunter] AI analysis failed for {record.nodeid}: {exc}")

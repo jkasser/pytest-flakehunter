@@ -21,10 +21,30 @@ Run any test suite with `--fh` and get a self-contained HTML report with:
 
 ---
 
+## What it catches — and what it doesn't
+
+FlakeHunter re-runs each test N times **in the same process, back-to-back**. That makes it strong at finding *intra-test* nondeterminism and blind to *inter-test* effects — worth knowing before you trust a green result.
+
+**Catches well**
+- Races, unseeded randomness, and time/order dependence *within* a single test
+- Resource leaks that compound under repetition
+- Environment- and branch-correlated failures, accumulated over time via history
+
+**Does _not_ catch**
+- **Order-dependent flakiness** — test A polluting state that breaks test B. Each test is re-run in isolation, so cross-test pollution is invisible. This is one of the most common real-world causes, so a clean FlakeHunter run does not rule it out.
+- Flakiness that only appears in a cold process or under real parallelism
+
+**On sample size:** a flake rate is an *estimate*. At the default 10 runs, a truly 5%-flaky test shows zero failures ~60% of the time. Every per-test rate in the report carries a 95% confidence interval and the run count (`n=`) — a "20%" rate from `2/10` actually spans roughly 6%–51%. Treat confident conclusions from few runs with suspicion; raise `--fh-runs` (or let history accumulate) when it matters.
+
+---
+
 ## Installation
 
 ```bash
 pip install pytest-flakehunter
+
+# with AI root-cause analysis (pulls in the Anthropic SDK)
+pip install "pytest-flakehunter[ai]"
 ```
 
 ## Usage
@@ -62,6 +82,12 @@ pytest tests/ --fh --fh-isolate
 | `--fh-history-dir PATH` | `.flakehunter/history` | Directory for persistent run history |
 | `--fh-no-history` | off | Skip writing to history this run |
 | `--fh-isolate` | off | Full fixture teardown between every attempt (see below) |
+| `--fh-min-flake-rate R` | 0.0 | Only show tests whose flake rate ≥ R in the report (summary counts stay global) |
+| `--fh-fail-fast` | off | Stop re-running a test once it has both passed and failed |
+
+> **Note on counts:** under `--fh`, only the *first* of each test's attempts is reported to pytest's own pass/fail tally and JUnit XML, so the summary line and exit code reflect a single run — the full re-run detail lives in the HTML report. A test that passes on attempt 1 but flakes later still exits 0, so don't gate CI on the exit code alone.
+
+> **Note on `--fh-fail-fast`:** because it stops as soon as a test both passes and fails, the observed flake rate (e.g. `2/3`) is biased high and not a real estimate. Such runs are badged **FLAKY** rather than a percentage, and are excluded from historical rate/trend math.
 
 ---
 
@@ -191,9 +217,9 @@ pytest_flakehunter/
 └── ai_analysis.py  # Anthropic API integration for root cause hypotheses
 ```
 
-**No external dependencies** beyond pytest itself. The HTML report is fully
-self-contained (no CDN calls, no JS frameworks) — safe to commit to repos or
-attach to Jira tickets.
+**No required dependencies** beyond pytest itself (the optional `[ai]` extra
+adds the Anthropic SDK). The HTML report is fully self-contained (no CDN calls,
+no JS frameworks) — safe to commit to repos or attach to Jira tickets.
 
 ---
 
@@ -203,7 +229,7 @@ attach to Jira tickets.
 git clone https://github.com/jkasser/pytest-flakehunter
 cd pytest-flakehunter
 pip install -e ".[dev]"
-pytest demo/sample_tests.py --fh --fh-runs=15
+pytest          # run the test suite (tests/)
 ```
 
 ---

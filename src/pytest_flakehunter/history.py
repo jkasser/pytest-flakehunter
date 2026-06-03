@@ -61,6 +61,7 @@ FIELDS = [
 
     # Run config
     "total_runs_requested",
+    "early_terminated",      # "true" if --fh-fail-fast stopped this run early
 
     # Attempt data
     "attempt",
@@ -231,10 +232,10 @@ def _safe_repr(val, max_len: int = 80) -> str:
 # ──────────────────────────────────────────────
 
 class HistoryWriter:
-    def __init__(self, history_dir: str = ".flakehunter/history"):
+    def __init__(self, history_dir: str = ".flakehunter/history", run_id: Optional[str] = None):
         self.history_dir = Path(history_dir)
         self.history_dir.mkdir(parents=True, exist_ok=True)
-        self.run_id = str(uuid.uuid4())[:8]
+        self.run_id = run_id or str(uuid.uuid4())[:8]
         self.timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.hw = capture_hardware()
         self.git = capture_git()
@@ -292,6 +293,7 @@ class HistoryWriter:
 
             # Config
             "total_runs_requested": total_runs,
+            "early_terminated": "true" if record.early_terminated else "false",
 
             # Attempt
             "attempt": attempt.attempt,
@@ -342,9 +344,15 @@ def summarize_history(rows: list[dict]) -> dict:
     if not rows:
         return {}
 
+    # Rows from runs stopped early (--fh-fail-fast) have a flake rate biased
+    # high, so exclude them from rate/trend math; they still inform failure
+    # locations, error types, and duration stats below.
+    rate_rows = [r for r in rows if r.get("early_terminated") != "true"]
+    rate_total = len(rate_rows)
+
     total = len(rows)
     failures = [r for r in rows if r.get("outcome") == "failed"]
-    passes   = [r for r in rows if r.get("outcome") == "passed"]
+    rate_failures = [r for r in rate_rows if r.get("outcome") == "failed"]
 
     def safe_float(v):
         try: return float(v)
@@ -355,7 +363,7 @@ def summarize_history(rows: list[dict]) -> dict:
 
     # Flake rate per run_id (so we can see trend over time)
     runs: dict[str, dict] = {}
-    for r in rows:
+    for r in rate_rows:
         rid = r.get("run_id", "")
         if rid not in runs:
             runs[rid] = {"ts": r.get("timestamp_utc", ""), "total": 0, "failed": 0}
@@ -371,7 +379,7 @@ def summarize_history(rows: list[dict]) -> dict:
 
     # Environment breakdown
     env_flake: dict[str, dict] = {}
-    for r in rows:
+    for r in rate_rows:
         host = r.get("hostname", "unknown")
         env_flake.setdefault(host, {"total": 0, "failed": 0})
         env_flake[host]["total"] += 1
@@ -381,7 +389,7 @@ def summarize_history(rows: list[dict]) -> dict:
     # Arg correlation: which fixture values appear most in failures?
     arg_fail_counts: dict[str, int] = {}
     arg_total_counts: dict[str, int] = {}
-    for r in rows:
+    for r in rate_rows:
         pid = r.get("parametrize_id", "")
         if pid:
             arg_total_counts[pid] = arg_total_counts.get(pid, 0) + 1
@@ -397,7 +405,8 @@ def summarize_history(rows: list[dict]) -> dict:
     return {
         "total_attempts": total,
         "total_failures": len(failures),
-        "overall_flake_rate": len(failures) / total if total else 0,
+        "early_terminated_attempts": total - rate_total,
+        "overall_flake_rate": len(rate_failures) / rate_total if rate_total else 0,
         "avg_duration_s": sum(durations) / len(durations) if durations else 0,
         "p95_duration_s": sorted(durations)[int(len(durations) * 0.95)] if len(durations) > 1 else 0,
         "avg_fail_duration_s": sum(fail_durations) / len(fail_durations) if fail_durations else 0,
