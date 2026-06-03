@@ -31,8 +31,9 @@ def generate_report(
     history_dir: str = None,
     min_flake_rate: float = 0.0,
 ) -> None:
-    if min_flake_rate > 0.0:
-        records = [r for r in records if r.flake_rate >= min_flake_rate]
+    # Summary stats are computed over ALL records; history loading, AI calls,
+    # and the rendered cards are limited to tests at/above the threshold.
+    shown = [r for r in records if r.flake_rate >= min_flake_rate]
 
     # Load historical summaries and raw rows
     history_summaries: dict[str, dict] = {}
@@ -40,7 +41,7 @@ def generate_report(
     if history_dir:
         try:
             from pytest_flakehunter.history import load_history, summarize_history
-            for r in records:
+            for r in shown:
                 rows = load_history(r.nodeid, history_dir=history_dir)
                 if rows:
                     history_summaries[r.nodeid] = summarize_history(rows)
@@ -56,14 +57,14 @@ def generate_report(
             use_ai = False
         else:
             from pytest_flakehunter.ai_analysis import analyze_flaky_test
-            for r in records:
+            for r in shown:
                 if r.flake_rate > 0 or history_summaries.get(r.nodeid):
                     ai_analyses[r.nodeid] = analyze_flaky_test(
                         r,
                         history_summary=history_summaries.get(r.nodeid),
                     )
 
-    html = _build_html(records, runs, ai_analyses, history_summaries, use_ai=use_ai, history_rows_map=history_rows_map)
+    html = _build_html(records, runs, ai_analyses, history_summaries, use_ai=use_ai, history_rows_map=history_rows_map, min_flake_rate=min_flake_rate)
     with open(report_path, "w", encoding="utf-8") as f:
         f.write(html)
 
@@ -372,7 +373,7 @@ def _heatmap_html(record: "TestFlakeRecord", history_rows: list[dict] = None) ->
 # HTML assembly
 # ──────────────────────────────────────────────
 
-def _build_html(records: list["TestFlakeRecord"], runs: int, ai_analyses: dict, history_summaries: dict = None, use_ai: bool = False, history_rows_map: dict = None) -> str:
+def _build_html(records: list["TestFlakeRecord"], runs: int, ai_analyses: dict, history_summaries: dict = None, use_ai: bool = False, history_rows_map: dict = None, min_flake_rate: float = 0.0) -> str:
     if history_summaries is None:
         history_summaries = {}
     if history_rows_map is None:
@@ -381,7 +382,20 @@ def _build_html(records: list["TestFlakeRecord"], runs: int, ai_analyses: dict, 
     flaky = sum(1 for r in records if r.flake_rate > 0)
     overall_rate = (sum(r.flake_rate for r in records) / total * 100) if total else 0
     worst = max(records, key=lambda r: r.flake_rate) if records else None
-    cards = "\n".join(_test_card(r, runs, ai_analyses.get(r.nodeid, ""), history_summaries.get(r.nodeid, {}), use_ai=use_ai, history_rows=history_rows_map.get(r.nodeid)) for r in records)
+
+    # Cards below may be filtered by --fh-min-flake-rate; the stats above always
+    # reflect every test analyzed so the denominator isn't silently changed.
+    shown = [r for r in records if r.flake_rate >= min_flake_rate]
+    hidden = total - len(shown)
+    filter_note = ""
+    if hidden > 0:
+        filter_note = (
+            f'<div style="font-family:var(--mono);font-size:12px;color:var(--muted);'
+            f'margin-bottom:16px">Showing {len(shown)} of {total} tests with flake rate '
+            f'≥ {min_flake_rate:.0%} (--fh-min-flake-rate); {hidden} lower-rate '
+            f'test{"s" if hidden != 1 else ""} hidden.</div>'
+        )
+    cards = "\n".join(_test_card(r, runs, ai_analyses.get(r.nodeid, ""), history_summaries.get(r.nodeid, {}), use_ai=use_ai, history_rows=history_rows_map.get(r.nodeid)) for r in shown)
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -739,7 +753,7 @@ body {{
     <div class="stat orange">
       <div class="stat-val">{overall_rate:.1f}%</div>
       <div class="stat-label">Avg Flake Rate</div>
-      <div class="stat-sub">across all tests</div>
+      <div class="stat-sub">mean per test · n={runs}</div>
     </div>
     <div class="stat green">
       <div class="stat-val">{worst.name[:18] + "…" if worst and len(worst.name) > 18 else (worst.name if worst else "—")}</div>
@@ -760,6 +774,7 @@ body {{
       Hide passing tests
     </button>
   </div>
+  {filter_note}
   <div class="cards">
     {cards}
   </div>
@@ -796,8 +811,23 @@ def _test_card(record: "TestFlakeRecord", runs: int, ai_text: str, history_summa
     if history_summary is None:
         history_summary = {}
     rate = record.flake_rate
-    badge_class = "high" if rate >= 0.4 else "medium" if rate >= 0.2 else "low" if rate > 0 else "none"
-    stable_class = " is-stable" if rate == 0 else ""
+    n_att = len(record.attempts)
+    lo, hi = wilson_interval(record.fail_count, n_att)
+
+    if record.early_terminated:
+        # Rate is biased high (we stopped as soon as it flaked) — don't show it.
+        badge_text = "FLAKY"
+        badge_class = "high"
+        badge_title = (f"Confirmed flaky after {n_att} runs, then stopped early "
+                       f"(--fh-fail-fast). Flake rate not estimated.")
+        conf_line = f'early stop · {record.fail_count}✗ in {n_att} runs'
+        stable_class = ""
+    else:
+        badge_text = f"{rate:.0%}"
+        badge_class = "high" if rate >= 0.4 else "medium" if rate >= 0.2 else "low" if rate > 0 else "none"
+        badge_title = f"{record.fail_count}/{n_att} runs failed · 95% Wilson CI {lo:.0%}–{hi:.0%}"
+        conf_line = f'95% CI {lo:.0%}–{hi:.0%} · n={n_att}'
+        stable_class = " is-stable" if rate == 0 else ""
 
     dots = "".join(
         f'<div class="dot {"fail" if a.outcome == "failed" else "pass"}" '
@@ -847,14 +877,15 @@ def _test_card(record: "TestFlakeRecord", runs: int, ai_text: str, history_summa
     return f"""
 <div class="card{stable_class}">
   <div class="card-header">
-    <span class="flake-badge {badge_class}">{rate:.0%}</span>
+    <span class="flake-badge {badge_class}" title="{_escape(badge_title)}">{badge_text}</span>
     <div>
       <div class="card-name">{_escape(record.name)}</div>
       <div class="card-file">{_escape(record.file)}</div>
     </div>
     <div style="flex:1"></div>
     <div style="font-family:var(--mono);font-size:13px;color:var(--muted);margin-right:16px;text-align:right">
-      {record.pass_count}✓ &nbsp; {record.fail_count}✗ &nbsp; avg {avg_d:.2f}s
+      <div>{record.pass_count}✓ &nbsp; {record.fail_count}✗ &nbsp; avg {avg_d:.2f}s</div>
+      <div style="font-size:10px;color:#6a6a88;margin-top:3px">{conf_line}</div>
     </div>
     <div class="run-dots">{dots}</div>
     <span class="chevron">▶</span>
@@ -972,6 +1003,22 @@ def _nice_ticks(lo: float, hi: float, n: int) -> list[float]:
         ticks.append(round(v, 10))
         v += step
     return ticks
+
+
+def wilson_interval(failures: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    """95% Wilson score interval for a binomial proportion (failures/n).
+
+    Honest at small n where the raw proportion misleads: 2/10 failures is a 20%
+    point estimate but a ~6%–51% interval — barely distinguishable from noise.
+    """
+    if n <= 0:
+        return (0.0, 0.0)
+    p = failures / n
+    z2 = z * z
+    denom = 1 + z2 / n
+    center = (p + z2 / (2 * n)) / denom
+    margin = (z * math.sqrt((p * (1 - p) + z2 / (4 * n)) / n)) / denom
+    return (max(0.0, center - margin), min(1.0, center + margin))
 
 
 def _truncate(s: str, n: int) -> str:

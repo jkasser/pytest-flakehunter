@@ -1,7 +1,7 @@
 """
 AI-powered root cause analysis for flaky tests.
-Uses the Anthropic SDK with prompt caching on the system prompt so repeated
-analyses across a test suite only charge for the per-test user content.
+Uses the Anthropic SDK (one focused call per flaky test) to turn clustered
+stack traces and historical trend data into a concise root-cause hypothesis.
 """
 
 from __future__ import annotations
@@ -108,15 +108,15 @@ Failure clusters:
 
 If historical data shows a trend, host correlation, or parameter correlation, call it out explicitly."""
 
+        # No prompt caching here: the shared system prompt is far under the
+        # ~1024-token minimum cacheable block, so a cache breakpoint would be
+        # silently ignored, and the per-test user content can't be shared. The
+        # SDK still earns its keep with automatic retries on 429/5xx.
         client = Anthropic(api_key=api_key)
         response = client.messages.create(
             model="claude-sonnet-4-6",
             max_tokens=400,
-            system=[{
-                "type": "text",
-                "text": _SYSTEM_PROMPT,
-                "cache_control": {"type": "ephemeral"},
-            }],
+            system=_SYSTEM_PROMPT,
             messages=[{"role": "user", "content": prompt}],
             timeout=20,
         )

@@ -14,22 +14,31 @@ from _pytest.runner import runtestprotocol
 # Helpers — operate on pytest's TestReport.longrepr
 # ──────────────────────────────────────────────
 
-def extract_frames(longrepr) -> list[tuple[str, int, str, str]]:
-	"""Return list of (filename, lineno, function, code_ctx) from a longrepr."""
-	if not longrepr:
-		return []
-	chain = getattr(longrepr, "chain", None)
-	if not chain:
-		return []
-	reprtb, _, _ = chain[-1]
+def _frames_from_reprtb(reprtb) -> list[tuple[str, int, str, str]]:
 	frames = []
-	for entry in (reprtb.reprentries if reprtb else []):
+	for entry in (getattr(reprtb, "reprentries", None) or []):
 		loc = getattr(entry, "reprfileloc", None)
 		if loc:
 			func = (loc.message or "").removeprefix("in ")
 			ctx = (getattr(entry, "lines", None) or [""])[0].strip()
 			frames.append((str(loc.path), loc.lineno, func, ctx))
 	return frames
+
+
+def extract_frames(longrepr) -> list[tuple[str, int, str, str]]:
+	"""Return list of (filename, lineno, function, code_ctx) from a longrepr.
+
+	Handles chained exceptions (longrepr.chain) and falls back to a plain
+	reprtraceback. Returns [] for tb styles that carry no structured frames
+	(e.g. --tb=native/line/no), so callers degrade gracefully instead of
+	crashing.
+	"""
+	if not longrepr:
+		return []
+	chain = getattr(longrepr, "chain", None)
+	if chain:
+		return _frames_from_reprtb(chain[-1][0])
+	return _frames_from_reprtb(getattr(longrepr, "reprtraceback", None))
 
 
 def extract_error(longrepr) -> tuple[str, str]:
@@ -52,7 +61,7 @@ def failure_fingerprint(longrepr) -> Optional[str]:
 	frames = extract_frames(longrepr)
 	if not frames:
 		return None
-	key = "|".join(f"{f[0]}:{f[1]}" for f in frames[-3:])
+	key = "|".join(f"{short_path(f[0])}:{f[1]}" for f in frames[-3:])
 	return hashlib.md5(key.encode(), usedforsecurity=False).hexdigest()[:8]
 
 
@@ -87,6 +96,7 @@ class AttemptResult:
 class TestFlakeRecord:
 	nodeid: str
 	attempts: list[AttemptResult] = field(default_factory=list)
+	early_terminated: bool = False  # True when --fh-fail-fast stopped before the full run budget
 
 	@property
 	def name(self) -> str:
@@ -173,6 +183,21 @@ def pytest_addoption(parser):
 
 def pytest_configure(config):
 	if config.getoption("--fh", default=False):
+		tbstyle = config.getoption("tbstyle", default="auto")
+		if tbstyle in ("native", "line", "no"):
+			print(
+				f"\n[flakehunter] note: --tb={tbstyle} produces no structured frames; "
+				f"failure clustering and heatmaps will be limited. Prefer --tb=long or --tb=short."
+			)
+		# Share one run_id across all xdist workers of a session so history rows
+		# from the same session correlate; fall back to a fresh id otherwise.
+		workerinput = getattr(config, "workerinput", None)
+		run_id = None
+		if workerinput:
+			# xdist exposes a session-shared id as "testrunuid" (no underscore).
+			uid = workerinput.get("testrunuid")
+			if uid:
+				run_id = uid[:8]
 		plugin = FlakeHunterPlugin(
 			runs=config.getoption("--fh-runs"),
 			report_path=config.getoption("--fh-report"),
@@ -182,6 +207,7 @@ def pytest_configure(config):
 			isolate=config.getoption("--fh-isolate"),
 			min_flake_rate=config.getoption("--fh-min-flake-rate"),
 			fail_fast=config.getoption("--fh-fail-fast"),
+			run_id=run_id,
 		)
 		config.pluginmanager.register(plugin, "flakehunter_plugin")
 		if config.pluginmanager.hasplugin("xdist"):
@@ -193,7 +219,7 @@ def pytest_configure(config):
 class FlakeHunterPlugin:
 	def __init__(self, runs, report_path, use_ai,
 				 history_dir=".flakehunter/history", no_history=False, isolate=False,
-				 min_flake_rate=0.0, fail_fast=False):
+				 min_flake_rate=0.0, fail_fast=False, run_id=None):
 		self.runs = runs
 		self.report_path = report_path
 		self.use_ai = use_ai
@@ -204,7 +230,7 @@ class FlakeHunterPlugin:
 		self.history = None
 		if not no_history:
 			from pytest_flakehunter.history import HistoryWriter
-			self.history = HistoryWriter(history_dir=history_dir)
+			self.history = HistoryWriter(history_dir=history_dir, run_id=run_id)
 
 	def pytest_runtest_protocol(self, item, nextitem):
 		record = TestFlakeRecord(nodeid=item.nodeid)
@@ -212,16 +238,23 @@ class FlakeHunterPlugin:
 		intermediate = _IntermediateNextItem(item)
 
 		for n in range(1, self.runs + 1):
-			# Under --fh-fail-fast: once the previous attempt confirmed flakiness
+			# Under --fh-fail-fast: once a prior attempt confirmed flakiness
 			# (both a pass and a fail exist), treat this attempt as the last so
 			# pytest uses `nextitem` for teardown and we break cleanly after.
 			confirmed_flaky = self.fail_fast and record.pass_count > 0 and record.fail_count > 0
 			is_last = (n == self.runs) or confirmed_flaky
+			if confirmed_flaky and n < self.runs:
+				# Stopped before the full run budget — the observed flake rate is
+				# biased high, so flag it and exclude it from rate/trend stats.
+				record.early_terminated = True
 			if self.isolate:
 				run_next = nextitem if is_last else None
 			else:
 				run_next = nextitem if is_last else intermediate
-			reports = runtestprotocol(item, log=True, nextitem=run_next)
+			# Only the first attempt is logged to pytest's reporters, so terminal
+			# output and JUnit XML count each test once rather than once per re-run.
+			# Every attempt is still captured in `record` for the HTML report.
+			reports = runtestprotocol(item, log=(n == 1), nextitem=run_next)
 			record.attempts.append(AttemptResult(attempt=n, reports=reports))
 			if is_last:
 				break
@@ -255,8 +288,14 @@ class FlakeHunterPlugin:
 			history_dir=history_dir,
 			min_flake_rate=self.min_flake_rate,
 		)
+		total_tests = len(self.records)
+		total_attempts = sum(len(r.attempts) for r in self.records.values())
+		flaky = sum(1 for r in self.records.values()
+					if r.pass_count > 0 and r.fail_count > 0)
+		print(f"\n[flakehunter] {total_tests} tests, {total_attempts} attempts, "
+			  f"{flaky} flaky (mixed pass/fail)")
 		if self.history:
-			print(f"\n[flakehunter] history: {self.history.history_dir}/")
+			print(f"[flakehunter] history: {self.history.history_dir}/")
 		print(f"[flakehunter] report:  {self.report_path}")
 
 
@@ -292,7 +331,11 @@ def _serialize_records(records: dict, config) -> list:
 				"attempt": attempt.attempt,
 				"reports": serialized_reports,
 			})
-		out.append({"nodeid": nodeid, "attempts": attempts})
+		out.append({
+			"nodeid": nodeid,
+			"attempts": attempts,
+			"early_terminated": record.early_terminated,
+		})
 	return out
 
 
@@ -302,6 +345,7 @@ def _deserialize_records(data: list, config) -> dict:
 	for rec_data in data:
 		nodeid = rec_data["nodeid"]
 		record = TestFlakeRecord(nodeid=nodeid)
+		record.early_terminated = rec_data.get("early_terminated", False)
 		for att_data in rec_data["attempts"]:
 			reports = []
 			for report_data in att_data["reports"]:

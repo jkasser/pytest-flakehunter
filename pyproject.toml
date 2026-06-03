@@ -32,6 +32,10 @@ Repository = "https://github.com/jkasser/pytest-flakehunter"
 [project.optional-dependencies]
 xdist = ["pytest-xdist"]
 ai = ["anthropic>=0.40"]
+dev = ["pytest-xdist"]
 
 [project.entry-points."pytest11"]
 flakehunter = "pytest_flakehunter.plugin"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
