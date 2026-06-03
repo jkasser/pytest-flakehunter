@@ -53,7 +53,7 @@ def failure_fingerprint(longrepr) -> Optional[str]:
 	if not frames:
 		return None
 	key = "|".join(f"{f[0]}:{f[1]}" for f in frames[-3:])
-	return hashlib.md5(key.encode()).hexdigest()[:8]
+	return hashlib.md5(key.encode(), usedforsecurity=False).hexdigest()[:8]
 
 
 def short_path(filename: str) -> str:
@@ -165,6 +165,10 @@ def pytest_addoption(parser):
 					help="Disable history recording for this run")
 	group.addoption("--fh-isolate", action="store_true", default=False,
 					help="Full fixture teardown between every attempt (slower but catches session-state flakes)")
+	group.addoption("--fh-min-flake-rate", type=float, default=0.0, metavar="RATE",
+					help="Only include tests with flake rate >= RATE in the report (0.0–1.0, default: 0.0)")
+	group.addoption("--fh-fail-fast", action="store_true", default=False,
+					help="Stop re-running a test as soon as it has both passed and failed")
 
 
 def pytest_configure(config):
@@ -176,6 +180,8 @@ def pytest_configure(config):
 			history_dir=config.getoption("--fh-history-dir"),
 			no_history=config.getoption("--fh-no-history"),
 			isolate=config.getoption("--fh-isolate"),
+			min_flake_rate=config.getoption("--fh-min-flake-rate"),
+			fail_fast=config.getoption("--fh-fail-fast"),
 		)
 		config.pluginmanager.register(plugin, "flakehunter_plugin")
 		if config.pluginmanager.hasplugin("xdist"):
@@ -186,11 +192,14 @@ def pytest_configure(config):
 
 class FlakeHunterPlugin:
 	def __init__(self, runs, report_path, use_ai,
-				 history_dir=".flakehunter/history", no_history=False, isolate=False):
+				 history_dir=".flakehunter/history", no_history=False, isolate=False,
+				 min_flake_rate=0.0, fail_fast=False):
 		self.runs = runs
 		self.report_path = report_path
 		self.use_ai = use_ai
 		self.isolate = isolate
+		self.min_flake_rate = min_flake_rate
+		self.fail_fast = fail_fast
 		self.records: dict[str, TestFlakeRecord] = {}
 		self.history = None
 		if not no_history:
@@ -203,15 +212,19 @@ class FlakeHunterPlugin:
 		intermediate = _IntermediateNextItem(item)
 
 		for n in range(1, self.runs + 1):
+			# Under --fh-fail-fast: once the previous attempt confirmed flakiness
+			# (both a pass and a fail exist), treat this attempt as the last so
+			# pytest uses `nextitem` for teardown and we break cleanly after.
+			confirmed_flaky = self.fail_fast and record.pass_count > 0 and record.fail_count > 0
+			is_last = (n == self.runs) or confirmed_flaky
 			if self.isolate:
-				# Full teardown after every attempt — catches session-state flakes
-				# but is slower since all fixtures are rebuilt each time.
-				run_next = nextitem if n == self.runs else None
+				run_next = nextitem if is_last else None
 			else:
-				# Default: preserve session/module fixtures across attempts for speed.
-				run_next = nextitem if n == self.runs else intermediate
+				run_next = nextitem if is_last else intermediate
 			reports = runtestprotocol(item, log=True, nextitem=run_next)
 			record.attempts.append(AttemptResult(attempt=n, reports=reports))
+			if is_last:
+				break
 
 		if self.history:
 			try:
@@ -240,6 +253,7 @@ class FlakeHunterPlugin:
 			report_path=self.report_path,
 			use_ai=self.use_ai,
 			history_dir=history_dir,
+			min_flake_rate=self.min_flake_rate,
 		)
 		if self.history:
 			print(f"\n[flakehunter] history: {self.history.history_dir}/")

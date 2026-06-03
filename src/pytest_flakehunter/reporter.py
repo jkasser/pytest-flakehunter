@@ -29,7 +29,11 @@ def generate_report(
     report_path: str,
     use_ai: bool = False,
     history_dir: str = None,
+    min_flake_rate: float = 0.0,
 ) -> None:
+    if min_flake_rate > 0.0:
+        records = [r for r in records if r.flake_rate >= min_flake_rate]
+
     # Load historical summaries and raw rows
     history_summaries: dict[str, dict] = {}
     history_rows_map: dict[str, list] = {}
